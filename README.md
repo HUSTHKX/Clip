@@ -1,0 +1,34 @@
+# Clip
+
+统一剪藏服务：手机/浏览器把链接丢过来，服务端提取正文与媒体、上传到图床、写进 Obsidian 仓库，并推送 Bark 通知。
+
+- 输入：`POST /<TOKEN>/clip`，JSON `{"text": "<链接或分享文案>"}`；也支持 `GET /<TOKEN>/clip?text=...`
+- 提取：everyinfra（X / YouTube / 小红书 / 抖音 / B站 / 知乎 / 微博 / 快手 / 头条），通用网页走 trafilatura
+- 视频：yt-dlp 优先，失败回落直链下载 + ffmpeg 合并（B站需要 `--http-chunk-size` 与限速）
+- 媒体：SHA-256 去重 → MinIO，失败占位图 + 指数退避补下
+- 笔记：YAML frontmatter（title/url/author/site/created/origin/agent/tags/summary）+ `obs-gallery` 图集块
+- 通知：Bark（notify-relay）
+
+## 环境变量
+
+| 变量 | 说明 |
+|---|---|
+| `CLIP_TOKEN` | 路径前缀里的访问令牌 |
+| `CLIP_DB` | SQLite 路径，默认 `/data/records.sqlite` |
+| `CLIP_VAULT` | Obsidian 仓库路径 |
+| `CLIP_INBOX` | 收件箱目录名，默认 `0-Inbox` |
+| `EVERYINFRA_API_KEY` | everyinfra API Key（提取与 AI 打标） |
+| `MINIO_ENDPOINT` / `MINIO_KEY` / `MINIO_SECRET` / `MINIO_BUCKET` | 图床 |
+| `CLIP_MEDIA_BASE` | 生成笔记里引用的公网媒体前缀 |
+| `CLIP_NOTIFY_URL` | Bark 通知地址 |
+| `CLIP_YTDLP` / `CLIP_YTDLP_PATH` | 是否启用 yt-dlp 及安装路径 |
+| `CLIP_COOKIECLOUD_URL` / `_UUID` / `_PASSWORD` | CookieCloud（登录墙站点） |
+
+## 运行
+
+```bash
+docker run -d --name Clip -p 8721:8721 \
+  -e CLIP_TOKEN=xxx -e EVERYINFRA_API_KEY=xxx \
+  -v /path/to/clip-data:/data -v /path/to/vault:/vault \
+  ghcr.io/OWNER/clip:latest
+```

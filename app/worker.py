@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""队列与流水线执行。"""
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.parse
+import random
+import string
+import time
+from datetime import datetime, timedelta, timezone
+
+import core
+from core import CFG, db, now
+
+BACKOFF = [60, 300, 1800, 7200, 43200]   # 1m 5m 30m 2h 12h
+
+
+def new_id():
+    return datetime.now().strftime("%Y%m%d-%H%M") + "-" + "".join(
+        random.choices(string.ascii_lowercase + string.digits, k=6))
+
+
+def iso(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+# ---------------------------------------------------------------- 入队 / 查询
+
+def enqueue(url="", text="", force=False):
+    url = (url or "").strip()
+    text = (text or "").strip()
+    if not url and not text:
+        raise ValueError("缺少 url 或 text")
+    if not url and text:
+        m = core.re.search(r'https?://\S+', text)
+        if m:
+            url = m.group(0).rstrip('，。,;；)）]')
+    key = core.norm_key(url) if url else "text:" + core.hashlib.sha1(text.encode()).hexdigest()[:24]
+    c = db()
+    row = c.execute("SELECT * FROM clips WHERE url_key=?", (key,)).fetchone()
+    if row and not force:
+        if row["status"] == "ok":
+            return {"status": "exists", "taskId": row["id"], "notePath": row["note_path"],
+                    "title": row["title"]}
+        if row["status"] == "partial":
+            c.execute("UPDATE clips SET status='queued', stage='save', next_run_at=?, refill_count=refill_count+1 WHERE id=?",
+                      (iso(datetime.now(timezone.utc)), row["id"]))
+            c.commit()
+            return {"status": "refill", "taskId": row["id"], "title": row["title"]}
+        if row["status"] in ("queued", "running"):
+            return {"status": "queued", "taskId": row["id"], "title": row["title"]}
+    tid = new_id()
+    if row:
+        c.execute("DELETE FROM media WHERE clip_id=?", (row["id"],))
+        c.execute("DELETE FROM clips WHERE id=?", (row["id"],))
+    c.execute("""INSERT INTO clips (id,url,url_key,text_hint,stage,status,attempts,next_run_at,created_at)
+                 VALUES (?,?,?,?,'extract','queued',0,?,?)""",
+              (tid, url, key, text, iso(datetime.now(timezone.utc)), now()))
+    c.commit()
+    return {"status": "queued", "taskId": tid}
+
+
+def task_info(tid):
+    c = db()
+    row = c.execute("SELECT * FROM clips WHERE id=?", (tid,)).fetchone()
+    if not row:
+        return None
+    ms = c.execute("SELECT status,COUNT(*) n FROM media WHERE clip_id=? GROUP BY status", (tid,)).fetchall()
+    return {
+        "id": row["id"], "status": row["status"], "stage": row["stage"],
+        "title": row["title"], "titleSource": row["title_source"],
+        "url": row["url"], "source": row["source"],
+        "notePath": row["note_path"], "warning": row["warning"],
+        "attempts": row["attempts"], "nextRunAt": row["next_run_at"],
+        "error": row["last_error"], "bytes": row["bytes"],
+        "media": {r["status"]: r["n"] for r in ms},
+        "createdAt": row["created_at"], "finishedAt": row["finished_at"],
+        "needsText": row["stage"] == "needs_text",
+        "needsLogin": row["stage"] == "needs_login",
+    }
+
+
+# ---------------------------------------------------------------- 通知
+
+def notify(text):
+    if not CFG["notify_url"]:
+        print("[notify]", text, flush=True)
+        return
+    try:
+        core.http(CFG["notify_url"], data=json.dumps({"text": text}).encode(),
+                  headers={"Content-Type": "application/json"}, timeout=15)
+    except Exception as e:
+        print("[notify-fail]", e, flush=True)
+
+
+# ---------------------------------------------------------------- 媒体
+
+def ensure_media(c, clip_id, idx, item):
+    mid = f"{clip_id}#{idx}"
+    row = c.execute("SELECT * FROM media WHERE id=?", (mid,)).fetchone()
+    if row:
+        return row
+    c.execute("""INSERT INTO media (id,clip_id,idx,kind,src_url,placeholder_url,audio_src,headers_json,
+                 status,attempts,next_run_at,refetch_json,created_at,updated_at)
+                 VALUES (?,?,?,?,?,?,?,?,'pending',0,?,?,?,?)""",
+              (mid, clip_id, idx, item["kind"], item["url"],
+               core.placeholder(idx, clip_id), item.get("audio"),
+               json.dumps(item.get("headers") or {}, ensure_ascii=False),
+               iso(datetime.now(timezone.utc)),
+               json.dumps(item.get("refetch"), ensure_ascii=False), now(), now()))
+    c.commit()
+    return c.execute("SELECT * FROM media WHERE id=?", (mid,)).fetchone()
+
+
+def ytdlp_video(page_url, workdir, cookies=None, safe=False):
+    """safe=True 时启用 B 站那一套保守参数（分块 4M / 单线程 / 限速 800K）。"""
+    """用 yt-dlp 下视频（B站这类 CDN 反爬/分片场景），返回文件路径或 None。"""
+    if not CFG.get("ytdlp"):
+        return None
+    env = dict(os.environ)
+    env["PYTHONPATH"] = CFG.get("ytdlp_path", "/data/pylibs") + ":" + env.get("PYTHONPATH", "")
+    out = os.path.join(workdir, "%(id)s.%(ext)s")
+    cmd = [sys.executable, "-m", "yt_dlp",
+           "-f", "bv*[height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b",
+           "--retries", "5", "--fragment-retries", "5",
+           "--merge-output-format", "mp4", "--no-playlist", "--no-warnings",
+           "-o", out, page_url]
+    if safe:
+        cmd[1:1] = ["--http-chunk-size", "4M", "--concurrent-fragments", "1", "--limit-rate", "800K"]
+    if cookies:
+        cmd[cmd.index("-o"):cmd.index("-o")] = ["--cookies", cookies]
+    try:
+        r = subprocess.run(cmd, env=env, timeout=900, capture_output=True, text=True)
+        if r.returncode != 0:
+            err = (r.stderr or "").strip().splitlines()
+            msg = err[-1][:200] if err else f"exit {r.returncode}"
+            if not safe:
+                print("[ytdlp-retry-safe]", msg, flush=True)
+                import shutil
+                for f in os.listdir(workdir):
+                    try:
+                        os.remove(os.path.join(workdir, f))
+                    except OSError:
+                        pass
+                return ytdlp_video(page_url, workdir, cookies, safe=True)
+            print("[ytdlp-fail]", msg, flush=True)
+            return {"error": msg}
+        for f in sorted(os.listdir(workdir)):
+            if f.endswith((".mp4", ".mkv", ".webm")):
+                return {"path": os.path.join(workdir, f)}
+    except Exception as e:
+        print("[ytdlp-error]", e, flush=True)
+        return {"error": str(e)[:200]}
+    return None
+
+
+def merge_av(vurl, aurl, headers):
+    """音视频分离（DASH）时用 ffmpeg 合并，返回 (sha256, bytes, ctype)。"""
+    import subprocess, tempfile, hashlib
+    d = tempfile.mkdtemp(prefix="clipav-")
+    vp, ap, op = os.path.join(d, "v.m4s"), os.path.join(d, "a.m4s"), os.path.join(d, "out.mp4")
+    try:
+        open(vp, "wb").write(core.download(vurl, headers)[1])
+        open(ap, "wb").write(core.download(aurl, headers)[1])
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", vp, "-i", ap,
+                        "-c", "copy", "-movflags", "+faststart", op], check=True, timeout=900)
+        blob = open(op, "rb").read()
+        return hashlib.sha256(blob).hexdigest(), blob, "video/mp4"
+    finally:
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def fetch_media(c, row, clip_url):
+    """下载 → 去重 → 上传，成功返回 media.maxhu.net 地址。"""
+    src = row["src_url"]
+    # 自己图床的地址走内网端点，避免容器里 IPv6 出不去
+    pub = CFG["media_base"].rstrip("/")
+    if CFG["minio_endpoint"] and src.startswith(pub + "/"):
+        src = CFG["minio_endpoint"].rstrip("/") + "/" + CFG["minio_bucket"] + src[len(pub):]
+    headers = {}
+    try:
+        if row["headers_json"]:
+            headers = json.loads(row["headers_json"]) or {}
+    except Exception:
+        headers = {}
+    if row["refetch_json"] and not headers:
+        try:
+            rf = json.loads(row["refetch_json"])
+            headers = {"Referer": "https://www.douyin.com/"} if rf.get("platform") == "douyin" else {}
+        except Exception:
+            pass
+    if row["kind"] == "video":
+        import tempfile, hashlib, shutil
+        d = tempfile.mkdtemp(prefix="ytdlp-")
+        try:
+            ckfile = None
+            try:
+                host = urllib.parse.urlsplit(clip_url or "").netloc.lower()
+                if host:
+                    ckfile = core.write_cookies(host, os.path.join(d, "cookies.txt"))
+            except Exception:
+                ckfile = None
+            got = ytdlp_video(clip_url, d, ckfile)
+            if got and got.get("error"):
+                row_err = got["error"]
+            path = (got or {}).get("path")
+            if path:
+                blob = open(path, "rb").read()
+                digest, ctype = hashlib.sha256(blob).hexdigest(), "video/mp4"
+            elif row["audio_src"]:
+                digest, blob, ctype = merge_av(src, row["audio_src"], headers)
+            else:
+                digest, blob, ctype = core.download(src, headers)
+            if not path and not blob:
+                raise RuntimeError(row_err or "下载失败")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+    else:
+        digest, blob, ctype = core.download(src, headers)
+    if row["kind"] == "video" and not (ctype or "").lower().startswith("video") and blob[4:8] != b"ftyp":
+        raise RuntimeError(f"下载到的不是视频（{ctype or '未知类型'}），不存占位")
+    hit = c.execute("SELECT * FROM blobs WHERE hash=?", (digest,)).fetchone()
+    if hit:
+        return f"{CFG['media_base']}/{hit['object_key']}", hit["size"]
+    ext = core.ext_of(ctype, src)
+    key = f"clip/{datetime.now().strftime('%Y-%m')}/{digest}{ext}"
+    url = core.upload(blob, key, ctype)
+    if not url:
+        raise RuntimeError("MinIO 未配置")
+    c.execute("INSERT OR IGNORE INTO blobs (hash,size,ext,object_key,first_seen) VALUES (?,?,?,?,?)",
+              (digest, len(blob), ext, key, now()))
+    c.commit()
+    return url, len(blob)
+
+
+# ---------------------------------------------------------------- 主流程
+
+def process(clip):
+    c = db()
+    cid = clip["id"]
+    try:
+        res = core.extract(clip["url"] or "", clip.get("text_hint") or "")
+        if not res["items"] and not res["text"]:
+            raise RuntimeError("没抓到任何内容")
+        title = core.norm_title(res.get("title") or "")
+        tags = core.norm_tags(res.get("tags"))
+        summary = core.norm_summary(res.get("summary") or "")
+        title_source = "origin"
+        tags_source = "origin" if tags else ""
+        summary_source = "origin" if summary else ""
+        warn_ai = ""
+
+        # AI 只补缺：标题缺失、或标签/摘要为空时才调用
+        # 图集类正文很短，改用「图片数」作为触发条件
+        need = (not title) or (not tags) or (not summary)
+        n_img = sum(1 for it in (res.get("items") or []) if it.get("kind") == "image")
+        enough = len(res.get("text") or "") >= 40 or n_img >= 3
+        # 图集类：标题就是一串标签，先按规则拆，拆不出来再交给 AI
+        if not tags and n_img >= 3 and core.looks_like_wordpile(title, res.get("site") or "", n_img):
+            tk = core.title_tags(title, res.get("site") or "", n_img)
+            if tk:
+                tags, tags_source = tk, "title"
+
+        if CFG["ai_enrich"] != "off" and need and enough and not tags:
+            ai = core.enrich(title, res, n_img)
+            if ai:
+                if not title and ai.get("title"):
+                    title, title_source = ai["title"], "ai"
+                if ai.get("tags"):
+                    merged = core.norm_tags(tags + ai["tags"]) if tags else ai["tags"]
+                    if merged:
+                        tags_source = "mixed" if tags else "ai"
+                        tags = merged
+                if not summary and ai.get("summary"):
+                    summary, summary_source = ai["summary"], "ai"
+            else:
+                warn_ai = "AI 元数据未通过校验"
+        # 有些平台把正文写成纯链接，标题会变成 URL，换成可读的名字
+        if title and re.match(r'^https?://', title):
+            tid = re.search(r'/(\d{6,})', title)
+            title = ""
+            if not title:
+                title = (res.get("site") or "剪藏") + (" 视频 " + tid.group(1) if tid else "")
+        title = title.strip() or "未命名剪藏"
+        c.execute("UPDATE clips SET source=?, stage='render', title=?, title_source=? WHERE id=?",
+                  (res["source"], title, title_source, cid))
+        c.commit()
+
+        media = []
+        for i, it in enumerate(res["items"], 1):
+            row = ensure_media(c, cid, i, it)
+            try:
+                url, size = fetch_media(c, row, clip["url"])
+                c.execute("UPDATE media SET status='ok', stored_url=?, bytes=?, content_hash=NULL, updated_at=? WHERE id=?",
+                          (url, size, now(), row["id"]))
+                media.append({"kind": it["kind"], "url": url, "caption": it.get("caption"), "bytes": size})
+            except Exception as e:
+                c.execute("UPDATE media SET status='pending', attempts=attempts+1, last_error=?, next_run_at=?, updated_at=? WHERE id=?",
+                          (str(e)[:300], iso(datetime.now(timezone.utc) + timedelta(seconds=BACKOFF[0])), now(), row["id"]))
+                media.append({"kind": it["kind"], "url": row["placeholder_url"],
+                              "caption": (it.get("caption") or "") + " · 待重试", "bytes": 0})
+            c.commit()
+
+        ok = sum(1 for m in media if not m["url"].startswith(CFG["media_base"] + "/_placeholder"))
+        total = len(media)
+        ctx = dict(clip)
+        ctx["title_source"] = title_source
+        ctx["tags_source"] = tags_source
+        ctx["summary_source"] = summary_source
+        note = core.render(ctx, res, media, title, tags, summary, res.get("source"))
+        path = core.unique_path(title)
+        core.atomic_write(path, note)
+        st = "ok" if ok == total else "partial"
+        warn = ("" if ok == total else f"{total-ok} 个媒体待重试")
+        if warn_ai:
+            warn = (warn + "；" if warn else "") + warn_ai
+        c.execute("""UPDATE clips SET stage='save', status=?, note_path=?, title=?, tags=?, summary=?,
+                     tags_source=?, summary_source=?, media_json=?, bytes=?, image_ok=?, image_total=?,
+                     warning=?, finished_at=? WHERE id=?""",
+                  (st, os.path.relpath(path, CFG["vault"]), title,
+                   json.dumps(tags, ensure_ascii=False), summary, tags_source, summary_source,
+                   json.dumps(media, ensure_ascii=False),
+                   sum(m["bytes"] for m in media), ok, total, warn, now(), cid))
+        c.commit()
+        try:
+            write_index()
+        except Exception as e:
+            print("[index-fail]", e, flush=True)
+        git_commit(os.path.relpath(path, CFG["vault"]), title)
+        head = "✅ 剪藏成功" if st == "ok" else f"⚠️ 部分完成（{ok}/{total}）"
+        notify(f"{head} · {title} · {total} 个媒体 · {sum(m['bytes'] for m in media)/1048576:.1f} MB")
+    except core.NeedsLogin as e:
+        n = (c.execute("SELECT attempts FROM clips WHERE id=?", (cid,)).fetchone() or {"attempts": 0})["attempts"] + 1
+        c.execute("UPDATE clips SET status='failed', stage='needs_login', attempts=?, last_error=? WHERE id=?",
+                  (n, f"需要登录：{e}（把该站点 cookie 同步到 CookieCloud 后重试）", cid))
+        c.commit()
+        notify(f"🔒 需要登录 · {clip['url']} · 该站点要 cookie，同步 CookieCloud 后点补剪")
+    except Exception as e:
+        n = (c.execute("SELECT attempts FROM clips WHERE id=?", (cid,)).fetchone() or {"attempts": 0})["attempts"] + 1
+        delay = BACKOFF[min(n - 1, len(BACKOFF) - 1)]
+        st = "failed" if n >= len(BACKOFF) else "queued"
+        c.execute("UPDATE clips SET status=?, attempts=?, last_error=?, next_run_at=? WHERE id=?",
+                  (st, n, str(e)[:500], iso(datetime.now(timezone.utc) + timedelta(seconds=delay)), cid))
+        c.commit()
+        if st == "failed":
+            notify(f"❌ 剪藏失败 · {clip['url'] or '纯文本'} · {str(e)[:120]}")
+    finally:
+        c.close()
+
+
+_LAST_REFILL = [0.0]
+
+
+def pick():
+    c = db()
+    row = c.execute("""SELECT * FROM clips WHERE status='queued' AND (next_run_at IS NULL OR next_run_at<=?)
+                       ORDER BY created_at LIMIT 1""", (iso(datetime.now(timezone.utc)),)).fetchone()
+    if row:
+        c.execute("UPDATE clips SET status='running' WHERE id=?", (row["id"],))
+        c.commit()
+    c.close()
+    return row
+
+
+def recover():
+    """容器重启后把残留的 running 状态放回队列，避免任务丢在中间态。"""
+    c = db()
+    n = c.execute("UPDATE clips SET status='queued' WHERE status='running'").rowcount
+    c.execute("UPDATE media SET status='pending' WHERE status='pending'")
+    c.commit()
+    c.close()
+    if n:
+        print(f"[recover] {n} 个中断任务已重新入队", flush=True)
+    return n
+
+
+def loop(stop=None):
+    while not (stop and stop.is_set()):
+        try:
+            row = pick()
+            if row:
+                print("[run]", row["id"], flush=True)
+                process(dict(row))
+                continue
+        except Exception as e:
+            print("[loop-error]", e, flush=True)
+        try:
+            sweep_media()
+        except Exception as e:
+            print("[sweep-error]", e, flush=True)
+        if time.time() - _LAST_REFILL[0] > 1800:
+            try:
+                k = auto_refill()
+                if k:
+                    print("[auto-refill]", k, flush=True)
+            except Exception as e:
+                print("[refill-error]", e, flush=True)
+            _LAST_REFILL[0] = time.time()
+        time.sleep(5)
+
+
+# ---------------------------------------------------------------- 媒体补下
+
+def refill_note(note_rel, old_url, new_url):
+    """把笔记里占位图 URL 换成真图，并把 caption 里的“待重试”去掉。"""
+    p = os.path.join(CFG["vault"], note_rel)
+    if not os.path.exists(p):
+        return False
+    s = open(p, encoding="utf-8").read()
+    if old_url not in s:
+        return False
+    s = s.replace(old_url, new_url)
+    s = s.replace(" · 待重试", "")
+    core.atomic_write(p, s)
+    return True
+
+
+def sweep_media(limit=5):
+    """补下到期的媒体，成功就回填笔记。"""
+    c = db()
+    rows = c.execute("""SELECT * FROM media WHERE status='pending'
+                        AND (next_run_at IS NULL OR next_run_at<=?)
+                        ORDER BY next_run_at LIMIT ?""",
+                     (iso(datetime.now(timezone.utc)), limit)).fetchall()
+    done = 0
+    for row in rows:
+        clip = c.execute("SELECT * FROM clips WHERE id=?", (row["clip_id"],)).fetchone()
+        try:
+            url, size = fetch_media(c, row, clip["url"] if clip else "")
+            c.execute("UPDATE media SET status='ok', stored_url=?, bytes=?, updated_at=? WHERE id=?",
+                      (url, size, now(), row["id"]))
+            c.commit()
+            if clip and clip["note_path"]:
+                refill_note(clip["note_path"], row["placeholder_url"], url)
+            done += 1
+        except Exception as e:
+            n = row["attempts"] + 1
+            st = "failed" if n >= len(BACKOFF) else "pending"
+            delay = BACKOFF[min(n - 1, len(BACKOFF) - 1)]
+            c.execute("UPDATE media SET status=?, attempts=?, last_error=?, next_run_at=?, updated_at=? WHERE id=?",
+                      (st, n, str(e)[:300],
+                       iso(datetime.now(timezone.utc) + timedelta(seconds=delay)), now(), row["id"]))
+            c.commit()
+        # 重算所属剪藏的状态
+        if clip:
+            agg = {r["status"]: r["n"] for r in c.execute(
+                "SELECT status,COUNT(*) n FROM media WHERE clip_id=? GROUP BY status", (clip["id"],))}
+            ok = agg.get("ok", 0)
+            total = sum(agg.values())
+            st = "ok" if ok == total and total else ("partial" if ok else "failed")
+            warn = "" if st == "ok" else f"{total - ok} 个媒体待重试"
+            c.execute("UPDATE clips SET status=?, image_ok=?, image_total=?, warning=? WHERE id=?",
+                      (st, ok, total, warn, clip["id"]))
+            c.commit()
+    c.close()
+    return done
+
+
+# ---------------------------------------------------------------- 可读索引
+
+def write_index():
+    """把剪藏记录写成 vault/_AI/剪藏索引.md，便于在 Obsidian 里翻。"""
+    c = db()
+    rows = c.execute("""SELECT id,source,title,status,note_path,created_at,image_ok,image_total
+                        FROM clips WHERE status IN ('ok','partial','failed')
+                        ORDER BY created_at DESC LIMIT 500""").fetchall()
+    stat = {r["status"]: r["n"] for r in c.execute(
+        "SELECT status,COUNT(*) n FROM clips GROUP BY status")}
+    c.close()
+    lines = ["---", "title: 剪藏索引", "type: 索引", "created: " + datetime.now().strftime("%Y-%m-%d"),
+             "origin: ai", "agent: clip", "generated: " + datetime.now().strftime("%Y-%m-%d"),
+             "tags: [索引, 剪藏]", "---", "",
+             f"# 剪藏索引（{len(rows)} 条）", "",
+             "| 时间 | 来源 | 标题 | 状态 | 媒体 | 笔记 |", "|---|---|---|---|---|---|"]
+    for r in rows:
+        name = (r["note_path"] or "").rsplit("/", 1)[-1].removesuffix(".md")
+        link = f"[[{name}]]" if name else "—"
+        media = f"{r['image_ok']}/{r['image_total']}" if r["image_total"] else "—"
+        lines.append(f"| {r['created_at'][:16].replace('T', ' ')} | {r['source'] or ''} | "
+                     f"{(r['title'] or '')[:28]} | {r['status']} | {media} | {link} |")
+    lines += ["", "统计：" + "，".join(f"{k} {v}" for k, v in sorted(stat.items())), ""]
+    p = os.path.join(CFG["vault"], "_AI", "剪藏索引.md")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    core.atomic_write(p, "\n".join(lines))
+    return p
+
+
+def refill(tid):
+    """把某条 partial 剪藏的失败媒体重新排队（用户点“补剪”或自动）。"""
+    c = db()
+    row = c.execute("SELECT * FROM clips WHERE id=?", (tid,)).fetchone()
+    if not row:
+        c.close()
+        return False
+    n = c.execute("""UPDATE media SET status='pending', next_run_at=? WHERE clip_id=? AND status!='ok'""",
+                  (iso(datetime.now(timezone.utc)), tid)).rowcount
+    if not n:
+        c.close()
+        return False
+    c.execute("UPDATE clips SET status='queued', stage='save', refill_count=refill_count+1 WHERE id=?", (tid,))
+    c.commit()
+    c.close()
+    return True
+
+
+def auto_refill(max_age_h=6, max_refill=3):
+    """自动补剪：超过 6 小时仍 partial、且补过不足 3 次的记录。"""
+    c = db()
+    cutoff = iso(datetime.now(timezone.utc) - timedelta(hours=max_age_h))
+    rows = c.execute("""SELECT id FROM clips WHERE status='partial' AND refill_count<?
+                        AND (finished_at IS NULL OR finished_at<?) LIMIT 5""",
+                     (max_refill, cutoff)).fetchall()
+    c.close()
+    n = 0
+    for r in rows:
+        if refill(r["id"]):
+            n += 1
+    return n
+
+
+def git_commit(note_rel, title=""):
+    """把新剪藏提交进 vault 的 git 仓库（NAS 上的裸仓库是同步源）。"""
+    vault = CFG["vault"]
+    try:
+        env = dict(os.environ, GIT_AUTHOR_NAME="Clip Service", GIT_AUTHOR_EMAIL="clip@maxhu.net",
+                   GIT_COMMITTER_NAME="Clip Service", GIT_COMMITTER_EMAIL="clip@maxhu.net")
+        def run(*args):
+            return subprocess.run(["git", "-C", vault, *args], env=env,
+                                  capture_output=True, text=True, timeout=120)
+        if run("rev-parse", "--git-dir").returncode != 0:
+            return
+        # 先拉远端：别人（PC/手机）的删除和修改必须先落地，否则 add -A 会把删掉的文件加回来
+        r = run("pull", "--rebase", "--autostash", "origin", "master")
+        if r.returncode != 0:
+            print("[git-pull-fail]", (r.stderr or "")[-200:], flush=True)
+            run("rebase", "--abort")
+        run("add", "-A")
+        if run("diff", "--cached", "--quiet").returncode == 0:
+            return
+        msg = f"clip: {title or os.path.basename(note_rel)}"[:120]
+        run("commit", "-m", msg)
+        r = run("push", "origin", "HEAD")
+        if r.returncode != 0:
+            print("[git-push-fail]", (r.stderr or "")[-200:], flush=True)
+    except Exception as e:
+        print("[git-error]", e, flush=True)

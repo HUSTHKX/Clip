@@ -1,0 +1,7 @@
+{
+  "hentaiclub.net": {
+    "site": "绅士会所",
+    "title_strip": [" - 绅士会所"],
+    "gallery": {"selector": "div.gallery-item img", "attr": "data-original"}
+  }
+}
