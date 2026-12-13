@@ -115,7 +115,10 @@ def _mb(b):
 def notify_saved(clip, title, total, media_bytes, ok, total_media, engine, url):
     """成功/部分完成：标题一行、结论一行，便于手机上一眼看清。"""
     label = SITE_LABEL.get(clip.get("source") or "", clip.get("source") or "剪藏")
-    if ok == total_media:
+    if total_media == 0:
+        head = f"✅ 剪藏成功 · {label}"
+        detail = "纯文字笔记 · 无媒体"
+    elif ok == total_media:
         head = f"✅ 剪藏成功 · {label}"
         detail = f"{total_media} 个媒体 · {_mb(media_bytes)}"
     else:
