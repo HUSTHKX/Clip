@@ -285,8 +285,8 @@ def process(clip):
             if not title:
                 title = (res.get("site") or "剪藏") + (" 视频 " + tid.group(1) if tid else "")
         title = title.strip() or "未命名剪藏"
-        c.execute("UPDATE clips SET source=?, stage='render', title=?, title_source=? WHERE id=?",
-                  (res["source"], title, title_source, cid))
+        c.execute("UPDATE clips SET source=?, stage='render', title=?, title_source=?, engine=? WHERE id=?",
+                  (res["source"], title, title_source, res.get("engine"), cid))
         c.commit()
 
         media = []
@@ -404,6 +404,17 @@ def loop(stop=None):
 
 # ---------------------------------------------------------------- 媒体补下
 
+def _append_log(old, err, status):
+    """每次失败追加 {t,status,error}，最多保留 20 条。"""
+    try:
+        arr = json.loads(old) if old else []
+    except Exception:
+        arr = []
+    arr.append({"t": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "s": status, "e": str(err)[:300]})
+    return json.dumps(arr[-20:], ensure_ascii=False)
+
+
 def refill_note(note_rel, old_url, new_url):
     """把笔记里占位图 URL 换成真图，并把 caption 里的“待重试”去掉。"""
     p = os.path.join(CFG["vault"], note_rel)
@@ -440,8 +451,9 @@ def sweep_media(limit=5):
             n = row["attempts"] + 1
             st = "failed" if n >= len(BACKOFF) else "pending"
             delay = BACKOFF[min(n - 1, len(BACKOFF) - 1)]
-            c.execute("UPDATE media SET status=?, attempts=?, last_error=?, next_run_at=?, updated_at=? WHERE id=?",
-                      (st, n, str(e)[:300],
+            log = _append_log(row["attempt_log"], e, st)
+            c.execute("UPDATE media SET status=?, attempts=?, last_error=?, attempt_log=?, next_run_at=?, updated_at=? WHERE id=?",
+                      (st, n, str(e)[:300], log,
                        iso(datetime.now(timezone.utc) + timedelta(seconds=delay)), now(), row["id"]))
             c.commit()
         # 重算所属剪藏的状态

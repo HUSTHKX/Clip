@@ -9,6 +9,18 @@
 - 笔记：YAML frontmatter（title/url/author/site/created/origin/agent/tags/summary）+ `obs-gallery` 图集块
 - 通知：Bark（notify-relay）
 
+## 解析引擎链
+
+`app/templates/engines.json` 按平台配置解析顺序（`everyinfra` / `ytdlp` / `web`），失败自动降级，实际使用的引擎记录在 `clips.engine` 并在记录页显示。
+
+```json
+{ "default": ["everyinfra", "ytdlp", "web"], "bilibili": ["everyinfra", "ytdlp"] }
+```
+
+## Cookie 可用性
+
+`GET /<TOKEN>/cookies` 列出 CookieCloud 里各站点 cookie 数、关键字段是否齐全，并给出「B站能否 1080P / 小红书视频是否可用」这类结论。
+
 ## 环境变量
 
 | 变量 | 说明 |

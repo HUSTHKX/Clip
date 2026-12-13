@@ -9,6 +9,8 @@
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import re
 import sqlite3
 import subprocess
@@ -85,7 +87,9 @@ def db():
     c.executescript(SCHEMA)
     for ddl in ("ALTER TABLE clips ADD COLUMN text_hint TEXT",
                 "ALTER TABLE media ADD COLUMN audio_src TEXT",
-                "ALTER TABLE media ADD COLUMN headers_json TEXT"):
+                "ALTER TABLE media ADD COLUMN headers_json TEXT",
+                "ALTER TABLE clips ADD COLUMN engine TEXT",
+                "ALTER TABLE media ADD COLUMN attempt_log TEXT"):
         try:
             c.execute(ddl)
             c.commit()
@@ -154,7 +158,7 @@ class NeedsLogin(Exception):
     pass
 
 
-CC_CACHE = {"t": 0, "d": {}}
+CC_CACHE = {"t": 0, "d": {}, "m": {}}
 
 
 def cc_data():
@@ -177,7 +181,9 @@ def cc_data():
             prev = hashlib.md5(prev + key + salt).digest()
             kiv += prev
         pt = unpad(AES.new(kiv[:32], AES.MODE_CBC, kiv[32:48]).decrypt(ct), 16)
-        CC_CACHE["d"] = json.loads(pt.decode()).get("cookie_data") or {}
+        obj = json.loads(pt.decode())
+        CC_CACHE["d"] = obj.get("cookie_data") or {}
+        CC_CACHE["m"] = {"update_time": obj.get("update_time")}
         CC_CACHE["t"] = time.time()
     except Exception as e:
         print("[cc-fail]", e, flush=True)
@@ -262,31 +268,108 @@ def looks_login(html):
 
 # ---------------------------------------------------------------- 抓取
 
+ENGINES_CACHE = {"t": 0, "v": None}
+
+
+def engines():
+    """读取 templates/engines.json（60 秒缓存），按平台给出解析引擎顺序。"""
+    import time as _t
+    if ENGINES_CACHE["v"] is not None and _t.time() - ENGINES_CACHE["t"] < 60:
+        return ENGINES_CACHE["v"]
+    p = os.environ.get("CLIP_ENGINES", os.path.join(os.path.dirname(__file__), "templates", "engines.json"))
+    try:
+        d = json.load(open(p, encoding="utf-8"))
+    except Exception:
+        d = {"default": ["everyinfra", "ytdlp", "web"]}
+    d.pop("_comment", None)
+    ENGINES_CACHE["v"], ENGINES_CACHE["t"] = d, _t.time()
+    return d
+
+
+PLATFORM_ALIASES = [
+    ("douyin.com", "douyin"), ("xiaohongshu.com", "xiaohongshu"), ("xhslink.com", "xiaohongshu"),
+    ("youtube.com", "youtube"), ("youtu.be", "youtube"),
+    ("twitter.com", "twitter"), ("x.com", "twitter"),
+    ("bilibili.com", "bilibili"), ("b23.tv", "bilibili"),
+    ("zhihu.com", "zhihu"), ("weibo.com", "weibo"), ("weibo.cn", "weibo"),
+    ("kuaishou.com", "kuaishou"), ("toutiao.com", "toutiao"),
+]
+
+
+def platform_key(host):
+    for suf, key in PLATFORM_ALIASES:
+        if host == suf or host.endswith("." + suf):
+            return key
+    return "web"
+
+
+def _ytdlp_dump(url):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = CFG.get("ytdlp_path", "/data/pylibs") + ":" + env.get("PYTHONPATH", "")
+    r = subprocess.run([sys.executable, "-m", "yt_dlp", "-J", "--no-warnings", "--no-playlist", url],
+                       env=env, capture_output=True, text=True, timeout=180)
+    if r.returncode != 0:
+        raise RuntimeError("yt-dlp: " + ((r.stderr or "").strip().splitlines() or ["失败"])[-1][:160])
+    return json.loads(r.stdout)
+
+
+def extract_ytdlp(url):
+    """通用兜底引擎：yt-dlp 只取元数据，媒体下载仍交给下载环节。"""
+    d = _ytdlp_dump(url)
+    items = []
+    if d.get("thumbnail"):
+        items.append(_item("image", d["thumbnail"], "封面"))
+    if d.get("duration") or d.get("_type") == "video":
+        items.append(_item("video", url, "视频"))
+    return {"items": items, "title": d.get("title") or "", "text": d.get("description") or "",
+            "author": d.get("uploader") or d.get("channel") or "",
+            "site": d.get("extractor_key") or "", "tags": [], "source": "ytdlp"}
+
+
+ADAPTERS = {
+    "douyin": lambda u, h: extract_douyin(u, h),
+    "xiaohongshu": lambda u, h: extract_xhs(u),
+    "youtube": lambda u, h: extract_youtube(u),
+    "twitter": lambda u, h: extract_twitter(u),
+    "bilibili": lambda u, h: extract_bilibili(u),
+    "zhihu": lambda u, h: extract_zhihu(u),
+    "weibo": lambda u, h: extract_weibo(u),
+    "kuaishou": lambda u, h: extract_kuaishou(u),
+    "toutiao": lambda u, h: extract_toutiao(u),
+}
+
+
 def extract(url, text_hint=""):
-    """返回 dict(items=[{kind,url,caption,headers,refetch}], title, text, author, site, tags)"""
+    """按 templates/engines.json 的引擎顺序解析，返回 dict(..., engine=用了哪个引擎)。"""
     host = (urllib.parse.urlsplit(url).netloc or "").lower() if url else ""
     if not url:
         return {"items": [], "title": "", "text": text_hint, "author": "", "site": "剪贴板",
-                "tags": [], "source": "text"}
-    if "douyin.com" in host:
-        return extract_douyin(url, text_hint)
-    if "xiaohongshu.com" in host or "xhslink.com" in host:
-        return extract_xhs(url)
-    if "youtube.com" in host or "youtu.be" in host:
-        return extract_youtube(url)
-    if "twitter.com" in host or host.endswith("x.com"):
-        return extract_twitter(url)
-    if "bilibili.com" in host or "b23.tv" in host:
-        return extract_bilibili(url)
-    if "zhihu.com" in host:
-        return extract_zhihu(url)
-    if "weibo.com" in host or "weibo.cn" in host:
-        return extract_weibo(url)
-    if "kuaishou.com" in host:
-        return extract_kuaishou(url)
-    if "toutiao.com" in host:
-        return extract_toutiao(url)
-    return extract_web(url)
+                "tags": [], "source": "text", "engine": "none"}
+    key = platform_key(host)
+    cfg = engines()
+    chain = cfg.get(key) or cfg.get("default") or ["everyinfra", "ytdlp", "web"]
+    errors = []
+    for name in chain:
+        try:
+            if name == "everyinfra":
+                fn = ADAPTERS.get(key)
+                if not fn:
+                    continue
+                res = fn(url, text_hint)
+            elif name == "ytdlp":
+                res = extract_ytdlp(url)
+            elif name == "web":
+                res = extract_web(url)
+            else:
+                continue
+            if res and (res.get("items") or res.get("text")):
+                res["engine"] = name
+                res["platform_key"] = key
+                return res
+            errors.append(f"{name}: 空结果")
+        except Exception as e:
+            errors.append(f"{name}: {str(e)[:120]}")
+    raise RuntimeError("所有引擎都失败 · " + " | ".join(errors))
 
 
 def _item(kind, u, cap="", headers=None, refetch=None, audio=None):
@@ -1002,3 +1085,44 @@ def title_tags(title, site="", n_img=0, limit=5):
     if n_img >= 5:
         out.append("图集")
     return norm_tags(out[:limit])
+
+
+COOKIE_NEEDS = [
+    ("bilibili.com", "B站", ["SESSDATA"], "有 SESSDATA 才能拿 1080P，否则只有 480P"),
+    ("xiaohongshu.com", "小红书", ["web_session", "a1"], "缺 web_session 时视频笔记容易 503"),
+    ("x.com", "X / 推特", ["auth_token"], "公开推文不需要，蓝标/私密内容才用"),
+    ("douyin.com", "抖音", ["ttwid", "sessionid"], "缺 ttwid 时直链容易过期"),
+    ("weibo.com", "微博", ["SUB"], "长文与视频需要登录态"),
+    ("zhihu.com", "知乎", ["z_c0"], "专栏全文需要登录态"),
+]
+
+
+def cc_meta():
+    cc_data()
+    return CC_CACHE["m"]
+
+
+def cookie_report():
+    """给 /cookies 页用：每个平台的 cookie 覆盖情况与结论。"""
+    data = cc_data()
+    rows = []
+    for dom, label, needs, note in COOKIE_NEEDS:
+        hit = cc_collect(dom)
+        names = {c.get("name") for c in hit}
+        have = [n for n in needs if n in names]
+        if not hit:
+            state, tone = "未配置", "bad"
+        elif needs and len(have) == len(needs):
+            state, tone = "可用", "ok"
+        elif have:
+            state, tone = "部分可用（缺 " + "、".join(n for n in needs if n not in names) + "）", "warn"
+        else:
+            state, tone = "已同步但无关键字段", "warn"
+        rows.append({"domain": dom, "label": label, "count": len(hit),
+                     "needs": needs, "have": have, "state": state, "tone": tone, "note": note})
+    extra = sorted(
+        ({"domain": d, "count": len(v)} for d, v in data.items()
+         if not any(d.lstrip(".").endswith(n[0]) for n in COOKIE_NEEDS)),
+        key=lambda x: -x["count"])
+    return {"updated": CC_CACHE["m"].get("update_time", ""), "platforms": rows,
+            "domains": len(data), "others": extra[:30]}

@@ -1,0 +1,14 @@
+{
+  "_comment": "每个平台按顺序尝试解析引擎，第一个成功的胜出；新增平台只需在这里加一行",
+  "default": ["everyinfra", "ytdlp", "web"],
+  "douyin": ["everyinfra", "ytdlp"],
+  "xiaohongshu": ["everyinfra", "ytdlp"],
+  "youtube": ["everyinfra", "ytdlp"],
+  "twitter": ["everyinfra", "ytdlp"],
+  "bilibili": ["everyinfra", "ytdlp"],
+  "zhihu": ["everyinfra", "ytdlp"],
+  "weibo": ["everyinfra", "ytdlp"],
+  "kuaishou": ["everyinfra", "ytdlp"],
+  "toutiao": ["everyinfra", "ytdlp"],
+  "web": ["web", "ytdlp"]
+}
