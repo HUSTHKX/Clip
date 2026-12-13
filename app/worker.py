@@ -84,7 +84,72 @@ def task_info(tid):
 
 # ---------------------------------------------------------------- 通知
 
-def notify(text):
+def notify(text, url=""):
+    if not CFG["notify_url"]:
+        print("[notify]", text.replace("\n", " | "), flush=True)
+        return
+    payload = {"text": text}
+    if url:
+        payload["url"] = url
+    try:
+        core.http(CFG["notify_url"], data=json.dumps(payload).encode(),
+                  headers={"Content-Type": "application/json"}, timeout=15)
+    except Exception as e:
+        print("[notify-fail]", e, flush=True)
+
+
+SITE_LABEL = {"bilibili": "B站", "youtube": "YouTube", "x": "X", "xhs": "小红书",
+              "douyin": "抖音", "weibo": "微博", "zhihu": "知乎", "kuaishou": "快手",
+              "toutiao": "头条", "web": "网页", "text": "文本"}
+
+
+def _short(t, n=42):
+    t = (t or "").strip().replace("\n", " ")
+    return t if len(t) <= n else t[: n - 1] + "…"
+
+
+def _mb(b):
+    return f"{b / 1048576:.1f} MB" if b >= 1048576 else f"{max(1, b // 1024)} KB"
+
+
+def notify_saved(clip, title, total, media_bytes, ok, total_media, engine, url):
+    """成功/部分完成：标题一行、结论一行，便于手机上一眼看清。"""
+    label = SITE_LABEL.get(clip.get("source") or "", clip.get("source") or "剪藏")
+    if ok == total_media:
+        head = f"✅ 剪藏成功 · {label}"
+        detail = f"{total_media} 个媒体 · {_mb(media_bytes)}"
+    else:
+        head = f"⚠️ 部分完成 · {label}"
+        detail = f"{ok}/{total_media} 个媒体成功 · {_mb(media_bytes)}（稍后自动补下）"
+    lines = [head, _short(title), detail]
+    if engine:
+        lines.append(f"引擎 {engine}")
+    notify("\n".join(lines), url)
+
+
+def notify_failed(clip, err, url):
+    label = SITE_LABEL.get(clip.get("source") or "", clip.get("source") or "剪藏")
+    hint = ""
+    e = str(err)
+    if "503" in e or "500" in e:
+        hint = "对方接口临时不可用，稍后点补剪"
+    elif "登录" in e or "cookie" in e.lower():
+        hint = "缺登录态，去 /cookies 看"
+    elif "超时" in e or "timeout" in e.lower():
+        hint = "网络超时，稍后自动重试"
+    lines = [f"❌ 剪藏失败 · {label}", _short(clip.get("url") or "纯文本", 60), _short(e, 70)]
+    if hint:
+        lines.append(f"→ {hint}")
+    notify("\n".join(lines), url)
+
+
+def notify_login(clip, host, url):
+    label = SITE_LABEL.get(clip.get("source") or "", clip.get("source") or "剪藏")
+    notify("\n".join([f"🔒 需要登录 · {label}", _short(clip.get("url") or "", 60),
+                      f"{host} 要求登录态", "→ 同步 CookieCloud 后点补剪"]), url)
+
+
+def _unused_notify(text):
     if not CFG["notify_url"]:
         print("[notify]", text, flush=True)
         return
@@ -330,14 +395,14 @@ def process(clip):
         except Exception as e:
             print("[index-fail]", e, flush=True)
         git_commit(os.path.relpath(path, CFG["vault"]), title)
-        head = "✅ 剪藏成功" if st == "ok" else f"⚠️ 部分完成（{ok}/{total}）"
-        notify(f"{head} · {title} · {total} 个媒体 · {sum(m['bytes'] for m in media)/1048576:.1f} MB")
+        notify_saved(dict(clip), title, total, sum(m["bytes"] for m in media), ok, total,
+                     res.get("engine") or "", f"https://clip.maxhu.net:4443/{CFG['token']}/t/{cid}")
     except core.NeedsLogin as e:
         n = (c.execute("SELECT attempts FROM clips WHERE id=?", (cid,)).fetchone() or {"attempts": 0})["attempts"] + 1
         c.execute("UPDATE clips SET status='failed', stage='needs_login', attempts=?, last_error=? WHERE id=?",
                   (n, f"需要登录：{e}（把该站点 cookie 同步到 CookieCloud 后重试）", cid))
         c.commit()
-        notify(f"🔒 需要登录 · {clip['url']} · 该站点要 cookie，同步 CookieCloud 后点补剪")
+        notify_login(dict(clip), str(e), f"https://clip.maxhu.net:4443/{CFG['token']}/t/{cid}")
     except Exception as e:
         n = (c.execute("SELECT attempts FROM clips WHERE id=?", (cid,)).fetchone() or {"attempts": 0})["attempts"] + 1
         delay = BACKOFF[min(n - 1, len(BACKOFF) - 1)]
@@ -346,7 +411,7 @@ def process(clip):
                   (st, n, str(e)[:500], iso(datetime.now(timezone.utc) + timedelta(seconds=delay)), cid))
         c.commit()
         if st == "failed":
-            notify(f"❌ 剪藏失败 · {clip['url'] or '纯文本'} · {str(e)[:120]}")
+            notify_failed(dict(clip), e, f"https://clip.maxhu.net:4443/{CFG['token']}/t/{cid}")
     finally:
         c.close()
 
