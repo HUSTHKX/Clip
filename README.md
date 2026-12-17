@@ -9,6 +9,7 @@
 - 媒体：SHA-256 去重 → MinIO，失败占位图 + 指数退避补下
 - 笔记：YAML frontmatter（title/url/author/site/created/origin/agent/tags/summary）+ `obs-gallery` 图集块
 - 通知：Bark（notify-relay）
+- 流量监控：后台线程每 30 秒采样容器网卡接收字节，按本地自然日累加；当天累计超过最近 7 个完整日中位数的 2 倍时提醒，每天最多一次。至少积累 3 天实际数据后生效；路由器侧另有总代理流量兜底监控
 
 ## 解析引擎链
 
@@ -35,6 +36,7 @@
 | `CLIP_MEDIA_BASE` | 生成笔记里引用的公网媒体前缀 |
 | `CLIP_NOTIFY_URL` | Bark 通知地址 |
 | `CLIP_YTDLP` / `CLIP_YTDLP_PATH` | 是否启用 yt-dlp 及安装路径 |
+| `CLIP_NET_IFACE` | 流量监控采样的容器网卡，默认 `eth0` |
 | `CLIP_COOKIECLOUD_URL` / `_UUID` / `_PASSWORD` | CookieCloud（登录墙站点） |
 
 ## 运行

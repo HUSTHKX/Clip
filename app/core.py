@@ -29,6 +29,8 @@ CFG = {
     "media_dir": os.environ.get("CLIP_MEDIA_DIR", "/data/media"),
     # 视频下载的临时目录：必须挂在持久化卷上，容器重启后才能接着续传
     "tmp_dir": os.environ.get("CLIP_TMP_DIR", "/data/tmp"),
+    # 容器内网卡名；流量监控读 /proc/net/dev 的这个网卡
+    "traffic_iface": os.environ.get("CLIP_NET_IFACE", "eth0"),
     "token": os.environ.get("CLIP_TOKEN", ""),
     "everyinfra_key": os.environ.get("EVERYINFRA_API_KEY", ""),
     "everyinfra_url": os.environ.get("EVERYINFRA_URL", "https://api.everyinfra.com/api/v1/social"),
@@ -73,6 +75,13 @@ CREATE TABLE IF NOT EXISTS media (
 CREATE INDEX IF NOT EXISTS idx_media_due ON media(status, next_run_at);
 CREATE TABLE IF NOT EXISTS blobs (
   hash TEXT PRIMARY KEY, size INTEGER, ext TEXT, object_key TEXT, first_seen TEXT
+);
+CREATE TABLE IF NOT EXISTS traffic_daily (
+  day TEXT PRIMARY KEY,
+  rx_bytes INTEGER NOT NULL DEFAULT 0,
+  raw_rx INTEGER,
+  updated_at TEXT,
+  alerted_at TEXT
 );
 """
 

@@ -239,6 +239,7 @@ class H(BaseHTTPRequestHandler):
 def main():
     worker.recover()
     threading.Thread(target=worker.loop, daemon=True).start()
+    threading.Thread(target=worker.traffic_loop, daemon=True).start()
     print(f"clip listening :{PORT}  token={'set' if CFG['token'] else 'none'}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 
