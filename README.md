@@ -4,7 +4,8 @@
 
 - 输入：`POST /<TOKEN>/clip`，JSON `{"text": "<链接或分享文案>"}`；也支持 `GET /<TOKEN>/clip?text=...`
 - 提取：everyinfra（X / YouTube / 小红书 / 抖音 / B站 / 知乎 / 微博 / 快手 / 头条），通用网页走 trafilatura
-- 视频：yt-dlp 优先，失败回落直链下载 + ffmpeg 合并（B站需要 `--http-chunk-size` 与限速）
+- 视频：直链 MP4 直接流式下载；其余优先 yt-dlp，失败回落直链下载 + ffmpeg 合并（B站需要 `--http-chunk-size` 与限速）
+- 下载可断点续传：`/data/tmp/media/<media-id>/` 保留 `.part`，yt-dlp 用 `--continue`，容器重启后从断点继续；已成功的媒体不会重下
 - 媒体：SHA-256 去重 → MinIO，失败占位图 + 指数退避补下
 - 笔记：YAML frontmatter（title/url/author/site/created/origin/agent/tags/summary）+ `obs-gallery` 图集块
 - 通知：Bark（notify-relay）

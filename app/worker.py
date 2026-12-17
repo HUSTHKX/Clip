@@ -182,21 +182,74 @@ def ensure_media(c, clip_id, idx, item):
     return c.execute("SELECT * FROM media WHERE id=?", (mid,)).fetchone()
 
 
+def media_workdir(mid):
+    """每个媒体固定一个持久化工作目录，重启后还能找到 .part。"""
+    safe = re.sub(r'[^A-Za-z0-9_.-]', '_', str(mid or "x"))
+    d = os.path.join(CFG.get("tmp_dir", "/data/tmp"), "media", safe)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def direct_video_url(url, audio_src):
+    """已经是直链 MP4 的（X 常见）不用再让 yt-dlp 解析页面。"""
+    if audio_src:
+        return False
+    try:
+        p = urllib.parse.urlsplit(url or "").path.lower()
+    except Exception:
+        return False
+    return p.endswith((".mp4", ".webm", ".mov", ".m4v"))
+
+
+def video_ctype_from_path(path):
+    return {
+        ".mp4": "video/mp4", ".webm": "video/webm",
+        ".mkv": "video/x-matroska", ".mov": "video/quicktime",
+    }.get(os.path.splitext(path)[1].lower(), "")
+
+
+def sidecar_ctype(path):
+    try:
+        return open(path + ".ctype", encoding="utf-8").read().strip()
+    except Exception:
+        return ""
+
+
+def find_video_file(workdir):
+    """找已经下好的完整视频；.part / .m4s / .url / .ctype 不算。"""
+    for name in ("direct", "out.mp4"):
+        p = os.path.join(workdir, name)
+        if os.path.isfile(p) and os.path.getsize(p) > 0:
+            return p
+    try:
+        for f in sorted(os.listdir(workdir)):
+            if f.endswith((".mp4", ".mkv", ".webm", ".mov")) and not f.endswith(".part"):
+                p = os.path.join(workdir, f)
+                if os.path.isfile(p) and os.path.getsize(p) > 0:
+                    return p
+    except OSError:
+        pass
+    return None
+
+
 def ytdlp_video(page_url, workdir, cookies=None, safe=False):
-    """safe=True 时启用 B 站那一套保守参数（分块 4M / 单线程 / 限速 800K）。"""
-    """用 yt-dlp 下视频（B站这类 CDN 反爬/分片场景），返回文件路径或 None。"""
+    """用 yt-dlp 下视频（B站这类 CDN 反爬/分片场景），返回 {"path":...} 或 {"error":...}。"""
     if not CFG.get("ytdlp"):
         return None
     env = dict(os.environ)
     env["PYTHONPATH"] = CFG.get("ytdlp_path", "/data/pylibs") + ":" + env.get("PYTHONPATH", "")
     out = os.path.join(workdir, "%(id)s.%(ext)s")
+    max_mb = max(1, int(CFG.get("video_max_mb", 2048)))
     cmd = [sys.executable, "-m", "yt_dlp",
+           "--continue",
            "-f", "bv*[height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b",
            "--retries", "5", "--fragment-retries", "5",
+           "--max-filesize", f"{max_mb}M",
            "--merge-output-format", "mp4", "--no-playlist", "--no-warnings",
            "-o", out, page_url]
     if safe:
-        cmd[1:1] = ["--http-chunk-size", "4M", "--concurrent-fragments", "1", "--limit-rate", "800K"]
+        # 注意：必须插在 "-m yt_dlp" 之后，之前放在 index 1 会被当成 python 的参数
+        cmd[3:3] = ["--http-chunk-size", "4M", "--concurrent-fragments", "1", "--limit-rate", "800K"]
     if cookies:
         cmd[cmd.index("-o"):cmd.index("-o")] = ["--cookies", cookies]
     try:
@@ -206,43 +259,41 @@ def ytdlp_video(page_url, workdir, cookies=None, safe=False):
             msg = err[-1][:200] if err else f"exit {r.returncode}"
             if not safe:
                 print("[ytdlp-retry-safe]", msg, flush=True)
-                import shutil
-                for f in os.listdir(workdir):
-                    try:
-                        os.remove(os.path.join(workdir, f))
-                    except OSError:
-                        pass
+                # 不删 .part；safe 重试沿用同一个 workdir，yt-dlp 会接着下
                 return ytdlp_video(page_url, workdir, cookies, safe=True)
             print("[ytdlp-fail]", msg, flush=True)
             return {"error": msg}
         for f in sorted(os.listdir(workdir)):
-            if f.endswith((".mp4", ".mkv", ".webm")):
-                return {"path": os.path.join(workdir, f)}
+            if f.endswith((".mp4", ".mkv", ".webm", ".mov")):
+                p = os.path.join(workdir, f)
+                if os.path.isfile(p) and os.path.getsize(p) > 0:
+                    return {"path": p}
     except Exception as e:
         print("[ytdlp-error]", e, flush=True)
         return {"error": str(e)[:200]}
     return None
 
 
-def merge_av(vurl, aurl, headers):
-    """音视频分离（DASH）时用 ffmpeg 合并，返回 (sha256, bytes, ctype)。"""
-    import subprocess, tempfile, hashlib
-    d = tempfile.mkdtemp(prefix="clipav-")
-    vp, ap, op = os.path.join(d, "v.m4s"), os.path.join(d, "a.m4s"), os.path.join(d, "out.mp4")
-    try:
-        open(vp, "wb").write(core.download(vurl, headers)[1])
-        open(ap, "wb").write(core.download(aurl, headers)[1])
+def merge_av(vurl, aurl, headers, workdir):
+    """音视频分离（DASH）时用 ffmpeg 合并，返回 (path, ctype)。"""
+    import subprocess
+    vp = os.path.join(workdir, "v.m4s")
+    ap = os.path.join(workdir, "a.m4s")
+    op = os.path.join(workdir, "out.mp4")
+    if not (os.path.isfile(op) and os.path.getsize(op) > 0):
+        max_bytes = max(1, int(CFG.get("video_max_mb", 2048))) * 1024 * 1024
+        core.download_to_file(vurl, vp, headers, max_bytes=max_bytes)
+        core.download_to_file(aurl, ap, headers, max_bytes=max_bytes)
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", vp, "-i", ap,
                         "-c", "copy", "-movflags", "+faststart", op], check=True, timeout=900)
-        blob = open(op, "rb").read()
-        return hashlib.sha256(blob).hexdigest(), blob, "video/mp4"
-    finally:
-        import shutil
-        shutil.rmtree(d, ignore_errors=True)
+    return op, "video/mp4"
 
 
 def fetch_media(c, row, clip_url):
     """下载 → 去重 → 上传，成功返回 media.maxhu.net 地址。"""
+    # 已经成功入库的媒体，在 clip 重跑/容器重启后直接复用，绝不重新下载
+    if row["status"] == "ok" and row["stored_url"]:
+        return row["stored_url"], row["bytes"] or 0
     src = row["src_url"]
     # 自己图床的地址走内网端点，避免容器里 IPv6 出不去
     pub = CFG["media_base"].rstrip("/")
@@ -261,47 +312,73 @@ def fetch_media(c, row, clip_url):
         except Exception:
             pass
     if row["kind"] == "video":
-        import tempfile, hashlib, shutil
-        d = tempfile.mkdtemp(prefix="ytdlp-")
-        try:
+        import shutil
+        workdir = media_workdir(row["id"])
+        max_bytes = max(1, int(CFG.get("video_max_mb", 2048))) * 1024 * 1024
+        path = find_video_file(workdir)
+        ctype = video_ctype_from_path(path) if path else ""
+        row_err = None
+        if not path and not direct_video_url(src, row["audio_src"]):
             ckfile = None
             try:
                 host = urllib.parse.urlsplit(clip_url or "").netloc.lower()
                 if host:
-                    ckfile = core.write_cookies(host, os.path.join(d, "cookies.txt"))
+                    ckfile = core.write_cookies(host, os.path.join(workdir, "cookies.txt"))
             except Exception:
                 ckfile = None
-            got = ytdlp_video(clip_url, d, ckfile)
+            got = ytdlp_video(clip_url, workdir, ckfile)
             if got and got.get("error"):
                 row_err = got["error"]
             path = (got or {}).get("path")
             if path:
-                blob = open(path, "rb").read()
-                digest, ctype = hashlib.sha256(blob).hexdigest(), "video/mp4"
-            elif row["audio_src"]:
-                digest, blob, ctype = merge_av(src, row["audio_src"], headers)
+                ctype = video_ctype_from_path(path)
+        if not path:
+            if row["audio_src"]:
+                path, ctype = merge_av(src, row["audio_src"], headers, workdir)
             else:
-                digest, blob, ctype = core.download(src, headers)
-            if not path and not blob:
-                raise RuntimeError(row_err or "下载失败")
-        finally:
-            shutil.rmtree(d, ignore_errors=True)
+                path, ctype, _ = core.download_to_file(
+                    src, os.path.join(workdir, "direct"), headers, max_bytes=max_bytes)
+        if not path:
+            raise RuntimeError(row_err or "下载失败")
+        if not ctype:
+            ctype = video_ctype_from_path(path) or sidecar_ctype(path)
+        size = os.path.getsize(path)
+        if size > max_bytes:
+            raise RuntimeError(f"视频超过 {max_bytes // (1024 * 1024)} MB 上限")
+        if not (ctype or "").lower().startswith("video"):
+            with open(path, "rb") as f:
+                head = f.read(16)
+            if head[4:8] != b"ftyp":
+                raise RuntimeError(f"下载到的不是视频（{ctype or '未知类型'}），不存占位")
+        digest = core.file_sha256(path)
+        hit = c.execute("SELECT * FROM blobs WHERE hash=?", (digest,)).fetchone()
+        if hit:
+            shutil.rmtree(workdir, ignore_errors=True)
+            return f"{CFG['media_base']}/{hit['object_key']}", hit["size"]
+        ext = core.ext_of(ctype, src)
+        key = f"clip/{datetime.now().strftime('%Y-%m')}/{digest}{ext}"
+        url = core.upload_file(path, key, ctype)
+        if not url:
+            raise RuntimeError("MinIO 未配置")
+        c.execute("INSERT OR IGNORE INTO blobs (hash,size,ext,object_key,first_seen) VALUES (?,?,?,?,?)",
+                  (digest, size, ext, key, now()))
+        c.commit()
+        shutil.rmtree(workdir, ignore_errors=True)
+        return url, size
     else:
         digest, blob, ctype = core.download(src, headers)
-    if row["kind"] == "video" and not (ctype or "").lower().startswith("video") and blob[4:8] != b"ftyp":
-        raise RuntimeError(f"下载到的不是视频（{ctype or '未知类型'}），不存占位")
-    hit = c.execute("SELECT * FROM blobs WHERE hash=?", (digest,)).fetchone()
-    if hit:
-        return f"{CFG['media_base']}/{hit['object_key']}", hit["size"]
-    ext = core.ext_of(ctype, src)
-    key = f"clip/{datetime.now().strftime('%Y-%m')}/{digest}{ext}"
-    url = core.upload(blob, key, ctype)
-    if not url:
-        raise RuntimeError("MinIO 未配置")
-    c.execute("INSERT OR IGNORE INTO blobs (hash,size,ext,object_key,first_seen) VALUES (?,?,?,?,?)",
-              (digest, len(blob), ext, key, now()))
-    c.commit()
-    return url, len(blob)
+        hit = c.execute("SELECT * FROM blobs WHERE hash=?", (digest,)).fetchone()
+        if hit:
+            return f"{CFG['media_base']}/{hit['object_key']}", hit["size"]
+        ext = core.ext_of(ctype, src)
+        key = f"clip/{datetime.now().strftime('%Y-%m')}/{digest}{ext}"
+        url = core.upload(blob, key, ctype)
+        if not url:
+            raise RuntimeError("MinIO 未配置")
+        c.execute("INSERT OR IGNORE INTO blobs (hash,size,ext,object_key,first_seen) VALUES (?,?,?,?,?)",
+                  (digest, len(blob), ext, key, now()))
+        c.commit()
+        return url, len(blob)
 
 
 # ---------------------------------------------------------------- 主流程

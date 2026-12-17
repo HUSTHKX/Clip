@@ -27,6 +27,8 @@ CFG = {
     "vault": os.environ.get("CLIP_VAULT", "/vault"),
     "inbox": os.environ.get("CLIP_INBOX", "0-Inbox"),
     "media_dir": os.environ.get("CLIP_MEDIA_DIR", "/data/media"),
+    # 视频下载的临时目录：必须挂在持久化卷上，容器重启后才能接着续传
+    "tmp_dir": os.environ.get("CLIP_TMP_DIR", "/data/tmp"),
     "token": os.environ.get("CLIP_TOKEN", ""),
     "everyinfra_key": os.environ.get("EVERYINFRA_API_KEY", ""),
     "everyinfra_url": os.environ.get("EVERYINFRA_URL", "https://api.everyinfra.com/api/v1/social"),
@@ -771,6 +773,164 @@ def download(src, headers=None, timeout=120):
         raise
 
 
+def download_to_file(src, dest, headers=None, timeout=120, max_bytes=None):
+    """流式下载到 dest，支持断点续传，返回 (path, ctype, size)。
+
+    - 未完成只写 dest.part；进程被杀或网络失败都保留，下次从已有字节继续；
+    - 已有 .part 时发 Range；服务端不支持 Range 就从头来；
+    - B站等对裸 GET 返回 403 的 CDN 走 4 MiB Range 分块；
+    - max_bytes 给视频设硬上限，防止长直播/异常流把配额吃穿。
+    """
+    base = {"User-Agent": CFG["ua"], **(headers or {})}
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    part, urlfile, ctypefile = dest + ".part", dest + ".url", dest + ".ctype"
+
+    def _read_ctype():
+        try:
+            return open(ctypefile, encoding="utf-8").read().strip()
+        except Exception:
+            return ""
+
+    def _write_ctype(ctype):
+        try:
+            with open(ctypefile, "w", encoding="utf-8") as f:
+                f.write(ctype or "")
+        except Exception:
+            pass
+
+    def _check_max(n):
+        if max_bytes and n > max_bytes:
+            raise RuntimeError("视频超过 %d MB 上限" % (max_bytes // (1024 * 1024)))
+
+    def _complete(ctype, size):
+        _write_ctype(ctype)
+        return dest, ctype, size
+
+    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+        return dest, _read_ctype(), os.path.getsize(dest)
+
+    # 旧 .part 若是别的 URL 留下的，不能接着拼
+    if os.path.exists(part):
+        try:
+            old = open(urlfile, encoding="utf-8").read().strip()
+        except Exception:
+            old = ""
+        if old and old != src:
+            os.remove(part)
+    try:
+        with open(urlfile, "w", encoding="utf-8") as f:
+            f.write(src)
+    except Exception:
+        pass
+
+    def _stream(r, mode, start):
+        ctype = r.headers.get("Content-Type", "")
+        cr = r.headers.get("Content-Range") or ""
+        total = None
+        if "/" in cr:
+            try:
+                total = int(cr.rsplit("/", 1)[-1])
+            except ValueError:
+                total = None
+        cl = r.headers.get("Content-Length")
+        if total is None and cl and cl.isdigit():
+            total = int(cl) + (start if mode == "ab" else 0)
+        if total is not None:
+            _check_max(total)
+        size = start
+        with open(part, mode) as f:
+            while True:
+                b = r.read(1 << 16)
+                if not b:
+                    break
+                f.write(b)
+                size += len(b)
+                _check_max(size)
+        if total is not None and size < total:
+            raise RuntimeError("下载未完成：%d/%d" % (size, total))
+        os.replace(part, dest)
+        return _complete(ctype, size)
+
+    # 普通 GET；有 .part 时带 Range 续传
+    start = os.path.getsize(part) if os.path.exists(part) else 0
+    try:
+        hdrs = dict(base)
+        if start:
+            hdrs["Range"] = "bytes=%d-" % start
+        req = urllib.request.Request(src, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if r.getcode() == 206:
+                cr = r.headers.get("Content-Range") or ""
+                if start and not cr.startswith("bytes %d-" % start):
+                    # 不能把起点不对的内容追加到旧文件后面
+                    os.remove(part)
+                    raise RuntimeError("Range 起点不匹配")
+                return _stream(r, "ab" if start else "wb", start)
+            return _stream(r, "wb", 0)
+    except urllib.error.HTTPError as e:
+        if e.code not in (403, 416):
+            raise
+        # B站等 CDN：裸 GET 403，只接受有限区间
+    except RuntimeError:
+        raise
+    except Exception:
+        raise
+
+    # 4 MiB Range 分块；从现有 .part 长度继续
+    chunk = 4 << 20
+    ctype, total = "", None
+    start = os.path.getsize(part) if os.path.exists(part) else 0
+    while True:
+        hdrs = dict(base)
+        hdrs["Range"] = "bytes=%d-%d" % (start, start + chunk - 1)
+        try:
+            req = urllib.request.Request(src, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                code = r.getcode()
+                ctype = ctype or r.headers.get("Content-Type", "")
+                cr = r.headers.get("Content-Range") or ""
+                if total is None and "/" in cr:
+                    try:
+                        total = int(cr.rsplit("/", 1)[-1])
+                    except ValueError:
+                        total = None
+                if total is not None:
+                    _check_max(total)
+                if code == 200:
+                    # 服务端忽略 Range，只能从 0 重来
+                    return _stream(r, "wb", 0)
+                data = r.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 416:
+                if total is not None and start >= total:
+                    os.replace(part, dest)
+                    return _complete(ctype, os.path.getsize(dest))
+                raise
+            raise
+        if not data:
+            break
+        with open(part, "ab") as f:
+            f.write(data)
+        start += len(data)
+        _check_max(start)
+        if (total is not None and start >= total) or len(data) < chunk:
+            break
+    if total is not None and start < total:
+        raise RuntimeError("分块下载未完成：%d/%d" % (start, total))
+    if not os.path.exists(part):
+        raise RuntimeError("分块下载没拿到数据")
+    os.replace(part, dest)
+    return _complete(ctype, os.path.getsize(dest))
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
 def ext_of(ctype, url):
     m = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
          ".gif": "image/gif", ".webp": "image/webp", ".mp4": "video/mp4"}
@@ -794,6 +954,23 @@ def upload(blob, key, ctype):
                                         retries={"max_attempts": 3}))
     s3.put_object(Bucket=CFG["minio_bucket"], Key=key, Body=blob,
                   ContentType=ctype or "application/octet-stream")
+    return f"{CFG['media_base']}/{key}"
+
+
+def upload_file(path, key, ctype):
+    """把磁盘文件流式上传到 MinIO，不把整个视频读进内存。"""
+    if not CFG["minio_endpoint"]:
+        return None
+    import boto3
+    from botocore.config import Config as BotoConfig
+    s3 = boto3.client("s3", endpoint_url=CFG["minio_endpoint"],
+                      aws_access_key_id=CFG["minio_key"],
+                      aws_secret_access_key=CFG["minio_secret"],
+                      region_name="us-east-1",
+                      config=BotoConfig(s3={"addressing_style": "path"},
+                                        retries={"max_attempts": 3}))
+    s3.upload_file(path, CFG["minio_bucket"], key,
+                   ExtraArgs={"ContentType": ctype or "application/octet-stream"})
     return f"{CFG['media_base']}/{key}"
 
 
