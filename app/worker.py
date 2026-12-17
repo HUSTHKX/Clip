@@ -609,8 +609,21 @@ def sweep_media(limit=5):
             total = sum(agg.values())
             st = "ok" if ok == total and total else ("partial" if ok else "failed")
             warn = "" if st == "ok" else f"{total - ok} 个媒体待重试"
-            c.execute("UPDATE clips SET status=?, image_ok=?, image_total=?, warning=? WHERE id=?",
-                      (st, ok, total, warn, clip["id"]))
+            has_note = False
+            if clip["note_path"]:
+                try:
+                    has_note = os.path.exists(os.path.join(CFG["vault"], clip["note_path"]))
+                except Exception:
+                    has_note = False
+            if not has_note and clip["stage"] not in ("needs_login", "needs_text"):
+                # 媒体补齐不等于剪藏完成；没有笔记就放回队列让 worker 重新渲染
+                c.execute("""UPDATE clips SET status='queued', stage='render', image_ok=?, image_total=?,
+                             warning=?, next_run_at=? WHERE id=?""",
+                          (ok, total, "媒体已齐，等待生成笔记",
+                           iso(datetime.now(timezone.utc)), clip["id"]))
+            else:
+                c.execute("UPDATE clips SET status=?, image_ok=?, image_total=?, warning=? WHERE id=?",
+                          (st, ok, total, warn, clip["id"]))
             c.commit()
     c.close()
     return done
