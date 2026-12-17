@@ -108,7 +108,7 @@ SITE_LABEL = {"bilibili": "B站", "youtube": "YouTube", "x": "X", "xhs": "小红
 # ---------------------------------------------------------------- 每日下载流量监控
 
 TRAFFIC_DAYS = 7
-TRAFFIC_MIN_DAYS = 3
+TRAFFIC_MIN_DAYS = 7
 TRAFFIC_MULT = 2
 
 
@@ -123,38 +123,43 @@ def _traffic_human(n):
     return f"{n} B"
 
 
-def read_net_rx(iface="eth0", path="/proc/net/dev"):
-    """读容器网卡累计接收字节；容器重启后该计数器会归零。"""
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                if line.lstrip().startswith(iface + ":"):
-                    return int(line.split(":", 1)[1].split()[0])
-    except Exception:
+def traffic_poll(c):
+    """从路由器快照读 NAS 10.10.10.10 的翻墙流量，写入当天/前 7 天。"""
+    url = CFG.get("traffic_feed") or ""
+    if not url:
         return None
-    return None
-
-
-def traffic_sample(c, raw, day=None, at=None):
-    """把网卡接收字节增量记到当天。raw 是容器网卡累计值。"""
-    if raw is None:
-        return 0
-    day = day or datetime.now().strftime("%Y-%m-%d")
-    at = at or now()
-    c.execute("INSERT OR IGNORE INTO traffic_daily(day,rx_bytes,updated_at) VALUES(?,0,?)",
-              (day, at))
-    last = c.execute("""SELECT raw_rx FROM traffic_daily
-                        WHERE raw_rx IS NOT NULL
-                        ORDER BY updated_at DESC, day DESC LIMIT 1""").fetchone()
-    delta = 0
-    if last and last["raw_rx"] is not None:
-        prev = int(last["raw_rx"])
-        # 容器重启会让网卡计数从头开始，此时把当前值全部算作新流量
-        delta = raw - prev if raw >= prev else raw
-    c.execute("UPDATE traffic_daily SET rx_bytes=rx_bytes+?, raw_rx=?, updated_at=? WHERE day=?",
-              (max(0, int(delta)), int(raw), at, day))
-    c.commit()
-    return max(0, int(delta))
+    try:
+        status, body, _ = core.http(url, timeout=15)
+        if status != 200:
+            print(f"[traffic-feed] HTTP {status}", flush=True)
+            return None
+        data = json.loads(body)
+        day = str(data.get("day") or "")
+        today = data.get("today") or {}
+        if not day or not isinstance(today, dict):
+            return None
+        at = now()
+        for h in data.get("history") or []:
+            d = str(h.get("day") or "")
+            if not d:
+                continue
+            b = int(h.get("bytes") or 0)
+            c.execute("""INSERT INTO traffic_daily(day,rx_bytes,raw_rx,updated_at)
+                         VALUES(?,?,NULL,?)
+                         ON CONFLICT(day) DO UPDATE SET
+                           rx_bytes=excluded.rx_bytes, updated_at=excluded.updated_at""",
+                      (d, b, at))
+        b = int(today.get("bytes") or 0)
+        c.execute("""INSERT INTO traffic_daily(day,rx_bytes,raw_rx,updated_at)
+                     VALUES(?,?,NULL,?)
+                     ON CONFLICT(day) DO UPDATE SET
+                       rx_bytes=excluded.rx_bytes, updated_at=excluded.updated_at""",
+                  (day, b, at))
+        c.commit()
+        return {"day": day, "top": str(today.get("top_host") or "")}
+    except Exception as e:
+        print("[traffic-feed-error]", e, flush=True)
+        return None
 
 
 def traffic_baseline(c, day=None):
@@ -170,7 +175,7 @@ def traffic_baseline(c, day=None):
     return vals
 
 
-def traffic_check(c, day=None):
+def traffic_check(c, day=None, top=""):
     """当天累计超过前 N 天中位数的 2 倍时提醒；每天最多一次。"""
     day = day or datetime.now().strftime("%Y-%m-%d")
     row = c.execute("SELECT rx_bytes, alerted_at FROM traffic_daily WHERE day=?",
@@ -193,10 +198,11 @@ def traffic_check(c, day=None):
     if total <= threshold:
         return False
     text = (
-        f"【Clip 流量监控】Clip 今日真实下载 {_traffic_human(total)}，\n"
+        f"【翻墙流量监控】NAS 10.10.10.10 今日代理流量 {_traffic_human(total)}，\n"
         f"超过近 {n} 天中位 {_traffic_human(med)} 的 {TRAFFIC_MULT} 倍"
         f"（阈值 {_traffic_human(threshold)}）。\n"
-        "检查是否有任务反复下载/重试。"
+        + (f"最大来源 {top}。\n" if top else "")
+        + "请检查 Clip 是否异常重下。"
     )
     if not notify(text):
         return False
@@ -206,26 +212,20 @@ def traffic_check(c, day=None):
 
 
 def traffic_loop(stop=None):
-    """独立线程：每 30 秒采样容器网卡，每分钟检查一次阈值。"""
-    last_check = 0
+    """独立线程：每分钟读路由器快照，检查 NAS 翻墙流量阈值。"""
+    if not CFG.get("traffic_feed"):
+        print("[traffic] feed not configured; monitor disabled", flush=True)
+        return
     while not (stop and stop.is_set()):
         try:
-            raw = read_net_rx(CFG.get("traffic_iface", "eth0"))
-            if raw is not None:
-                c = db()
-                traffic_sample(c, raw)
-                c.close()
+            c = db()
+            info = traffic_poll(c)
+            if info:
+                traffic_check(c, info["day"], info.get("top") or "")
+            c.close()
         except Exception as e:
-            print("[traffic-sample-error]", e, flush=True)
-        if time.time() - last_check >= 60:
-            try:
-                c = db()
-                traffic_check(c)
-                c.close()
-            except Exception as e:
-                print("[traffic-check-error]", e, flush=True)
-            last_check = time.time()
-        time.sleep(30)
+            print("[traffic-check-error]", e, flush=True)
+        time.sleep(60)
 
 
 def _short(t, n=42):

@@ -29,8 +29,9 @@ CFG = {
     "media_dir": os.environ.get("CLIP_MEDIA_DIR", "/data/media"),
     # 视频下载的临时目录：必须挂在持久化卷上，容器重启后才能接着续传
     "tmp_dir": os.environ.get("CLIP_TMP_DIR", "/data/tmp"),
-    # 容器内网卡名；流量监控读 /proc/net/dev 的这个网卡
-    "traffic_iface": os.environ.get("CLIP_NET_IFACE", "eth0"),
+    # 路由器生成的 NAS 翻墙流量快照；Clip 只读，不直接读容器网卡
+    "traffic_feed": os.environ.get("CLIP_TRAFFIC_FEED",
+                                   "http://10.10.10.1/traffic/usage.json"),
     "token": os.environ.get("CLIP_TOKEN", ""),
     "everyinfra_key": os.environ.get("EVERYINFRA_API_KEY", ""),
     "everyinfra_url": os.environ.get("EVERYINFRA_URL", "https://api.everyinfra.com/api/v1/social"),
