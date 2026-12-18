@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import core
 import worker
-from core import CFG, db
+from core import CFG, db, VERSION
 
 PORT = int(__import__("os").environ.get("CLIP_PORT", "8721"))
 TITLE = "剪藏记录"
@@ -24,7 +24,7 @@ th,td{{border-bottom:1px solid #eee;padding:8px 10px;text-align:left;font-size:1
 th{{background:#f4f4f5;font-weight:600}} .ok{{color:#0a7d33}} .partial{{color:#b26a00}}
 .failed{{color:#b3261e}} .queued,.running{{color:#555}} .muted{{color:#888}}
 code{{background:#f2f2f4;padding:1px 4px;border-radius:3px}}
-.tag{{display:inline-block;background:#eef;border-radius:10px;padding:1px 8px;margin:2px 4px 2px 0;font-size:12px;color:#335}}</style></head><body><p><a href="/">记录</a> · <a href="/cookies">Cookie 可用性</a></p>{body}</body></html>"""
+.tag{{display:inline-block;background:#eef;border-radius:10px;padding:1px 8px;margin:2px 4px 2px 0;font-size:12px;color:#335}}</style></head><body><p><a href="/">记录</a> · <a href="/cookies">Cookie 可用性</a></p>{body}<p class=muted>Clip v{html.escape(VERSION)}</p></body></html>"""
 
 
 def badge(s):
@@ -164,7 +164,7 @@ class H(BaseHTTPRequestHandler):
             c = db()
             q = c.execute("SELECT COUNT(*) n FROM clips WHERE status='queued'").fetchone()["n"]
             c.close()
-            return self._json({"ok": True, "queued": q})
+            return self._json({"ok": True, "queued": q, "version": VERSION})
         if p == "/":
             return self._send(200, index(qs))
         if p.startswith("/t/"):

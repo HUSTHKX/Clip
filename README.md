@@ -2,6 +2,8 @@
 
 统一剪藏服务：手机/浏览器把链接丢过来，服务端提取正文与媒体、上传到图床、写进 Obsidian 仓库，并推送 Bark 通知。
 
+当前版本：`0.1.0`（Semantic Versioning）
+
 - 输入：`POST /<TOKEN>/clip`，JSON `{"text": "<链接或分享文案>"}`；也支持 `GET /<TOKEN>/clip?text=...`
 - 提取：everyinfra（X / YouTube / 小红书 / 抖音 / B站 / 知乎 / 微博 / 快手 / 头条），通用网页走 trafilatura
 - 视频：直链 MP4 直接流式下载；其余优先 yt-dlp，失败回落直链下载 + ffmpeg 合并（B站需要 `--http-chunk-size` 与限速）

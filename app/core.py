@@ -22,6 +22,17 @@ from datetime import datetime, timezone
 
 import yaml
 
+
+def _read_version():
+    try:
+        with open(os.path.join(os.path.dirname(__file__), "VERSION"), encoding="utf-8") as f:
+            return f.read().strip() or "0.0.0-dev"
+    except Exception:
+        return "0.0.0-dev"
+
+
+VERSION = os.environ.get("CLIP_VERSION", _read_version())
+
 CFG = {
     "db": os.environ.get("CLIP_DB", "/data/records.sqlite"),
     "vault": os.environ.get("CLIP_VAULT", "/vault"),
