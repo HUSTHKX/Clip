@@ -31,12 +31,18 @@ def iso(dt):
 def enqueue(url="", text="", force=False):
     url = (url or "").strip()
     text = (text or "").strip()
-    if not url and not text:
-        raise ValueError("缺少 url 或 text")
+    # URL 字段不一定真是链接：客户端把整段分享文案塞过来时，回退到文本提取
+    if url and not re.match(r'^https?://[^\s]+$', url, re.I):
+        text = (text + " " + url).strip() if text else url
+        url = ""
     if not url and text:
         m = core.re.search(r'https?://\S+', text)
         if m:
             url = m.group(0).rstrip('，。,;；)）]')
+    if not url and not text:
+        raise ValueError("缺少 url 或 text")
+    if not url and not re.sub(r'(?i)\babout:blank\b', '', text).strip():
+        raise ValueError("分享内容没有链接（about:blank），请从帖子本身复制链接后再剪藏")
     key = core.norm_key(url) if url else "text:" + core.hashlib.sha1(text.encode()).hexdigest()[:24]
     c = db()
     row = c.execute("SELECT * FROM clips WHERE url_key=?", (key,)).fetchone()

@@ -207,15 +207,15 @@ class H(BaseHTTPRequestHandler):
         if not data:
             data = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
 
-        def pick(*keys):
+        def pick(*keys, allow_single=True):
             for k in keys:
                 v = data.get(k)
                 if isinstance(v, list):
                     v = " ".join(str(x) for x in v)
                 if v:
                     return str(v)
-            # 兜底：只有一个字段（哪怕键名是空的）就直接当正文用
-            if len(data) == 1:
+            # 兜底只留给 text：单字段 {"text": "分享文案"} 不能被当成 url
+            if allow_single and len(data) == 1:
                 v = next(iter(data.values()))
                 if isinstance(v, list):
                     v = " ".join(str(x) for x in v)
@@ -225,7 +225,7 @@ class H(BaseHTTPRequestHandler):
         if p != "/clip":
             return self._send(404, "not found")
         try:
-            out = worker.enqueue(pick("url", "link", "URL", "href"),
+            out = worker.enqueue(pick("url", "link", "URL", "href", allow_single=False),
                                  pick("text", "input", "content", "body", "value"),
                                  force=str(data.get("force", "")).lower() in ("1", "true", "yes"))
         except Exception as e:
