@@ -33,29 +33,66 @@ def badge(s):
 
 def index(qs):
     st = qs.get("status", [""])[0]
+    q = (qs.get("q") or [""])[0].strip()
+    hv = qs.get("has_video", [""])[0].lower() in ("1", "true", "yes", "on")
     c = db()
-    sql = "SELECT * FROM clips"
+    where = []
     args = []
     if st:
-        sql += " WHERE status=?"
+        where.append("status=?")
         args.append(st)
-    sql += " ORDER BY created_at DESC LIMIT 200"
-    rows = c.execute(sql, args).fetchall()
+    if q:
+        like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        fields = ("id", "title", "url", "note_path", "source", "tags", "summary", "text_hint")
+        where.append("(" + " OR ".join(
+            f"COALESCE({f},'') LIKE ? ESCAPE '\\'" for f in fields) + ")")
+        args += [like] * len(fields)
+    if hv:
+        where.append("EXISTS (SELECT 1 FROM media m WHERE m.clip_id=clips.id AND m.kind='video')")
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+    total = c.execute("SELECT COUNT(*) FROM clips" + where_sql, args).fetchone()[0]
+    rows = c.execute("SELECT * FROM clips" + where_sql +
+                     " ORDER BY created_at DESC LIMIT 200", args).fetchall()
     c.close()
+
+    def link_for(s):
+        params = []
+        if s:
+            params.append("status=" + urllib.parse.quote(s))
+        if q:
+            params.append("q=" + urllib.parse.quote(q))
+        if hv:
+            params.append("has_video=1")
+        return "/?" + "&".join(params) if params else "/"
+
     trs = []
     for r in rows:
-        note = r["note_path"] or ""
         link = f'<a href="/t/{r["id"]}">{html.escape(r["title"] or "(无标题)")}</a>'
         trs.append(f"<tr><td class=muted>{r['created_at'][:16].replace('T',' ')}</td>"
                    f"<td>{html.escape(r['source'] or '')}<br><span class=muted>{html.escape(r['engine'] or '')}</span></td><td>{link}</td>"
                    f"<td>{badge(r['status'])}</td>"
                    f"<td class=muted>{html.escape((r['warning'] or '')[:40])}</td>"
                    f"<td class=muted>{r['bytes']//1024 if r['bytes'] else 0} KB</td></tr>")
-    filt = "".join(f'<a href="/?status={s}" style="margin-right:8px">{s}</a>'
-                   for s in ("", "ok", "partial", "failed", "queued"))
-    return page(f"<h2>{TITLE}</h2><p>{filt}</p>"
-                f"<table><tr><th>时间</th><th>来源</th><th>标题</th><th>状态</th>"
-                f"<th>备注</th><th>大小</th></tr>{''.join(trs)}</table>")
+    labels = (("", "全部"), ("ok", "ok"), ("partial", "partial"), ("failed", "failed"), ("queued", "queued"))
+    filt = "".join(f'<a href="{link_for(s)}" style="margin-right:8px">{label}</a>' for s, label in labels)
+    search = (
+        '<form method="get" style="margin:12px 0">'
+        f'<input name="q" value="{html.escape(q, quote=True)}" placeholder="搜索标题 / 链接 / 标签 / 摘要" '
+        'style="padding:6px;width:min(420px,70vw)">'
+        + (f'<input type="hidden" name="status" value="{html.escape(st, quote=True)}">' if st else "")
+        + f'<label style="margin-left:8px"><input type="checkbox" name="has_video" value="1"{" checked" if hv else ""}> 只看视频</label>'
+        + '<button type="submit" style="margin-left:8px">搜索</button>'
+        + (f' <a href="/{("?status=" + urllib.parse.quote(st)) if st else ""}" style="margin-left:8px">清空搜索</a>'
+           if q or hv else "")
+        + '</form>'
+    )
+    summary = f"匹配 {total} 条" if q or hv else f"共 {total} 条"
+    if total > len(rows):
+        summary += f"，显示最近 {len(rows)} 条"
+    table = (f"<table><tr><th>时间</th><th>来源</th><th>标题</th><th>状态</th>"
+             f"<th>备注</th><th>大小</th></tr>{''.join(trs)}</table>" if rows
+             else "<p>没有匹配记录</p>")
+    return page(f"<h2>{TITLE}</h2><p class=muted>{summary}</p>{search}<p>{filt}</p>{table}")
 
 
 def detail(tid):

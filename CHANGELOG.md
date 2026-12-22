@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-22
+
+### Added
+
+- 剪藏记录页支持关键词搜索（标题、链接、笔记路径、标签、摘要、ID）与“只看视频”筛选。
+
 ## [0.1.0] - 2026-12-18
 
 Initial versioned release.
@@ -24,4 +30,5 @@ Initial versioned release.
 - 修复 POST 文本分享被误当作 URL 的问题。
 - 拦截无链接的 `about:blank` 分享。
 
+[0.2.0]: https://github.com/HUSTHKX/Clip/releases/tag/v0.2.0
 [0.1.0]: https://github.com/HUSTHKX/Clip/releases/tag/v0.1.0

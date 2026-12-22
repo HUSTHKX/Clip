@@ -2,7 +2,7 @@
 
 统一剪藏服务：手机/浏览器把链接丢过来，服务端提取正文与媒体、上传到图床、写进 Obsidian 仓库，并推送 Bark 通知。
 
-当前版本：`0.1.0`（Semantic Versioning）
+当前版本：`0.2.0`（Semantic Versioning）
 
 - 输入：`POST /<TOKEN>/clip`，JSON `{"text": "<链接或分享文案>"}`；也支持 `GET /<TOKEN>/clip?text=...`
 - 提取：everyinfra（X / YouTube / 小红书 / 抖音 / B站 / 知乎 / 微博 / 快手 / 头条），通用网页走 trafilatura
@@ -11,6 +11,7 @@
 - 媒体：SHA-256 去重 → MinIO，失败占位图 + 指数退避补下
 - 笔记：YAML frontmatter（title/url/author/site/created/origin/agent/tags/summary）+ `obs-gallery` 图集块
 - 通知：Bark（notify-relay）
+- 记录页支持关键词搜索（标题/链接/标签/摘要/ID）和“只看视频”筛选
 - 流量监控：后台线程每分钟读取路由器生成的 NAS 10.10.10.10 翻墙流量快照，当天累计超过最近 7 个完整日中位数的 2 倍时提醒，每天最多一次。路由器侧另有全部设备总代理流量兜底监控
 
 ## 解析引擎链
